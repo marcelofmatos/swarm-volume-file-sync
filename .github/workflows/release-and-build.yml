@@ -49,12 +49,16 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: ⚙️ Setup Git
+        env:
+          ACTOR: ${{ github.actor }}
         run: |
-          git config --local user.email "${{ github.actor }}@users.noreply.github.com"
-          git config --local user.name "${{ github.actor }}"
+          git config --local user.email "${ACTOR}@users.noreply.github.com"
+          git config --local user.name "${ACTOR}"
 
       - name: 🔢 Calculate new version
         id: version
+        env:
+          VERSION_TYPE: ${{ github.event.inputs.version_type }}
         run: |
           git fetch --tags
 
@@ -77,7 +81,7 @@ jobs:
             MINOR=$(echo "$CURRENT_VERSION" | cut -d. -f2)
             PATCH=$(echo "$CURRENT_VERSION" | cut -d. -f3)
             
-            case "${{ github.event.inputs.version_type }}" in
+            case "$VERSION_TYPE" in
               "major")
                 NEW_VERSION="$((MAJOR + 1)).0.0"
                 ;;
@@ -96,8 +100,9 @@ jobs:
 
       - name: 📝 Get Recent Changes
         id: changes
+        env:
+          CURRENT: ${{ steps.version.outputs.current_version }}
         run: |
-          CURRENT="${{ steps.version.outputs.current_version }}"
 
           if [ "$CURRENT" = "0.0.0" ]; then
             echo "Getting recent commits for initial release"
@@ -118,8 +123,9 @@ jobs:
           } >> $GITHUB_OUTPUT
 
       - name: 🏷️ Create and push tag
+        env:
+          NEW_VERSION: ${{ steps.version.outputs.new_version }}
         run: |
-          NEW_VERSION="${{ steps.version.outputs.new_version }}"
 
           # Check if tag already exists
           if git rev-parse "$NEW_VERSION" >/dev/null 2>&1; then
@@ -133,14 +139,15 @@ jobs:
       - name: 📋 Create GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NEW_VERSION: ${{ steps.version.outputs.new_version }}
+          CURRENT_VERSION: ${{ steps.version.outputs.current_version }}
+          VERSION_TYPE: ${{ github.event.inputs.version_type }}
+          CHANGES: ${{ steps.changes.outputs.changelog }}
+          PRERELEASE: ${{ github.event.inputs.prerelease }}
+          ACTOR: ${{ github.actor }}
         run: |
-          NEW_VERSION="${{ steps.version.outputs.new_version }}"
-          CURRENT_VERSION="${{ steps.version.outputs.current_version }}"
-          VERSION_TYPE="${{ github.event.inputs.version_type }}"
-          CHANGES="${{ steps.changes.outputs.changelog }}"
-
           PRERELEASE_FLAG=""
-          if [ "${{ github.event.inputs.prerelease }}" = "true" ]; then
+          if [ "$PRERELEASE" = "true" ]; then
             PRERELEASE_FLAG="--prerelease"
           fi
 
@@ -165,16 +172,16 @@ jobs:
 
           \`\`\`bash
           # Specific version (recommended for production)
-          docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:$NEW_VERSION
+          docker pull $REGISTRY/$IMAGE_NAME:$NEW_VERSION
 
           # Minor version (gets latest patch updates)
-          docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:$MINOR_VERSION
+          docker pull $REGISTRY/$IMAGE_NAME:$MINOR_VERSION
 
           # Major version (gets latest minor.patch updates)
-          docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:$MAJOR
+          docker pull $REGISTRY/$IMAGE_NAME:$MAJOR
 
           # Latest (always gets the newest release)
-          docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+          docker pull $REGISTRY/$IMAGE_NAME:latest
           \`\`\`
 
           **Deploy:** set \`IMAGE_TAG=$NEW_VERSION\` in the stack \`.env\` (see README).
@@ -184,7 +191,7 @@ jobs:
           ### 📋 Release Info
           - **Type**: $VERSION_TYPE release
           - **Previous Version**: $CURRENT_VERSION
-          - **Released by**: @${{ github.actor }}
+          - **Released by**: @$ACTOR
           EOF
           )
             
@@ -261,30 +268,31 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: 📋 Generate summary
+        env:
+          NEW_VERSION: ${{ steps.semantic_tags.outputs.full_version }}
+          MAJOR_VERSION: ${{ steps.semantic_tags.outputs.major_version }}
+          MINOR_VERSION: ${{ steps.semantic_tags.outputs.minor_version }}
         run: |
-          NEW_VERSION="${{ steps.semantic_tags.outputs.full_version }}"
-          MAJOR_VERSION="${{ steps.semantic_tags.outputs.major_version }}"
-          MINOR_VERSION="${{ steps.semantic_tags.outputs.minor_version }}"
           echo "## ✅ Release $NEW_VERSION Created and Published!" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "**🏷️ Version**: $NEW_VERSION" >> $GITHUB_STEP_SUMMARY
           echo "**🌍 Platforms**: linux/amd64" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "### 🐳 Docker Tags Available" >> $GITHUB_STEP_SUMMARY
-          echo "- \`${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:$NEW_VERSION\` (full version)" >> $GITHUB_STEP_SUMMARY
-          echo "- \`${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:$MINOR_VERSION\` (minor version)" >> $GITHUB_STEP_SUMMARY
-          echo "- \`${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:$MAJOR_VERSION\` (major version)" >> $GITHUB_STEP_SUMMARY
-          echo "- \`${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest\` (latest)" >> $GITHUB_STEP_SUMMARY
+          echo "- \`$REGISTRY/$IMAGE_NAME:$NEW_VERSION\` (full version)" >> $GITHUB_STEP_SUMMARY
+          echo "- \`$REGISTRY/$IMAGE_NAME:$MINOR_VERSION\` (minor version)" >> $GITHUB_STEP_SUMMARY
+          echo "- \`$REGISTRY/$IMAGE_NAME:$MAJOR_VERSION\` (major version)" >> $GITHUB_STEP_SUMMARY
+          echo "- \`$REGISTRY/$IMAGE_NAME:latest\` (latest)" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "### 🚀 Quick Start" >> $GITHUB_STEP_SUMMARY
           echo "\`\`\`bash" >> $GITHUB_STEP_SUMMARY
           echo "# Use specific version" >> $GITHUB_STEP_SUMMARY
-          echo "docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:$NEW_VERSION" >> $GITHUB_STEP_SUMMARY
+          echo "docker pull $REGISTRY/$IMAGE_NAME:$NEW_VERSION" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "# Or use minor version (gets latest patch)" >> $GITHUB_STEP_SUMMARY
-          echo "docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:$MINOR_VERSION" >> $GITHUB_STEP_SUMMARY
+          echo "docker pull $REGISTRY/$IMAGE_NAME:$MINOR_VERSION" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "# Or use major version (gets latest minor.patch)" >> $GITHUB_STEP_SUMMARY
-          echo "docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:$MAJOR_VERSION" >> $GITHUB_STEP_SUMMARY
+          echo "docker pull $REGISTRY/$IMAGE_NAME:$MAJOR_VERSION" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
