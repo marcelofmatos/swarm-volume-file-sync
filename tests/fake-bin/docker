@@ -3,6 +3,8 @@
 #   FAKE_COPY_STATE   estado da task do job de cópia (default "Complete 1 second ago")
 #   FAKE_STALE_JOB=1  simula job de cópia sobrando de execução anterior
 #   FAKE_COPY_SLEEP   segundos que o "service create" demora
+#   FAKE_STATE        diretório de estado (configs = lock; mkdir é atômico)
+#   FAKE_OWNER_STATE  estado da task dona do lock em "docker inspect" (default running)
 echo "docker $*" >> "$FAKE_LOG"
 case "$1 $2" in
     "service inspect")
@@ -17,6 +19,23 @@ case "$1 $2" in
         ;;
     "service create")
         sleep "${FAKE_COPY_SLEEP:-0}"
+        ;;
+    "config create")
+        # docker config create --label owner=<id> <nome> -
+        owner=${4#owner=}
+        cat > /dev/null
+        mkdir "$FAKE_STATE/cfg-$5" 2>/dev/null || { echo "config $5 already exists" >&2; exit 1; }
+        echo "$owner" > "$FAKE_STATE/cfg-$5/owner"
+        ;;
+    "config inspect")
+        [ -f "$FAKE_STATE/cfg-$3/owner" ] || exit 1
+        cat "$FAKE_STATE/cfg-$3/owner"
+        ;;
+    "config rm")
+        rm -rf "$FAKE_STATE/cfg-$3"
+        ;;
+    inspect*)
+        echo "${FAKE_OWNER_STATE:-running}"
         ;;
 esac
 exit 0

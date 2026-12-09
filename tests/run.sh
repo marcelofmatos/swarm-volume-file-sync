@@ -8,11 +8,17 @@ TMP=$(mktemp -d)
 # Valores fictícios de exemplo.
 export STOP_SERVICE=myapp-staging_database NODE=swarm-worker-1 \
     SRC_VOLUME=myapp_db-data DST_VOLUME=myapp-staging_db-data FILE_NAME=app.fdb
-export FAKE_LOG="$TMP/calls.log"
+export FAKE_LOG="$TMP/calls.log" FAKE_STATE="$TMP/state" TASK_ID=task-a
+LOCK=volume-file-sync-lock-myapp-staging_database
 PASS=0
 FAIL=0
 
-reset() { : > "$FAKE_LOG"; unset FAKE_COPY_STATE FAKE_STALE_JOB FAKE_COPY_SLEEP DRY_RUN; }
+reset() {
+    : > "$FAKE_LOG"; rm -rf "$FAKE_STATE"; mkdir -p "$FAKE_STATE"
+    unset FAKE_COPY_STATE FAKE_STALE_JOB FAKE_COPY_SLEEP FAKE_OWNER_STATE DRY_RUN
+}
+# Simula lock já existente com dono $1.
+hold_lock() { mkdir "$FAKE_STATE/cfg-$LOCK"; echo "$1" > "$FAKE_STATE/cfg-$LOCK/owner"; }
 ok() { PASS=$((PASS + 1)); echo "ok   - $1"; }
 nok() { FAIL=$((FAIL + 1)); echo "FAIL - $1"; sed 's/^/       /' "$FAKE_LOG"; }
 
@@ -113,7 +119,56 @@ t_required() {
     else nok "obrigatórias (rc=$rc)"; fi
 }
 
-t_order; t_required; t_copy_cmd; t_copy_fails; t_term; t_stale_job; t_dry_run; t_cron; t_cron_missing
+t_lock_released() {
+    reset
+    sh "$ROOT/volume-file-sync.sh" > /dev/null 2>&1; rc=$?
+    l=$(line_of "config create --label owner=task-a $LOCK")
+    a=$(line_of 'service scale myapp-staging_database=0')
+    r=$(line_of "config rm $LOCK")
+    c=$(line_of 'service scale myapp-staging_database=1')
+    if [ $rc -eq 0 ] && [ "$l" -gt 0 ] && [ "$l" -lt "$a" ] && [ "$r" -gt "$c" ] && [ ! -e "$FAKE_STATE/cfg-$LOCK" ]; then
+        ok "lock: adquirido antes de tudo e liberado no fim"
+    else nok "lock adquirido/liberado (rc=$rc)"; fi
+}
+
+t_lock_busy() {
+    reset
+    hold_lock task-b
+    export FAKE_STALE_JOB=1
+    sh "$ROOT/volume-file-sync.sh" > "$TMP/out" 2>&1; rc=$?
+    if [ $rc -eq 0 ] && ! grep -Eq 'service (scale|create|rm)|config rm' "$FAKE_LOG" \
+        && grep -q 'task-b' "$TMP/out" && [ -e "$FAKE_STATE/cfg-$LOCK" ]; then
+        ok "lock ocupado por task ativa: sai 0 sem tocar em nada"
+    else nok "lock ocupado (rc=$rc)"; fi
+}
+
+t_lock_stale() {
+    reset
+    hold_lock task-morta
+    export FAKE_OWNER_STATE=failed
+    sh "$ROOT/volume-file-sync.sh" > /dev/null 2>&1; rc=$?
+    r=$(line_of "config rm $LOCK")
+    a=$(line_of 'service scale myapp-staging_database=0')
+    if [ $rc -eq 0 ] && [ "$r" -gt 0 ] && [ "$r" -lt "$a" ]; then
+        ok "lock órfão (task morta): removido e execução segue"
+    else nok "lock órfão (rc=$rc)"; fi
+}
+
+t_concurrent() {
+    reset
+    export FAKE_COPY_SLEEP=2
+    TASK_ID=task-1 sh "$ROOT/volume-file-sync.sh" > "$TMP/o1" 2>&1 & p1=$!
+    TASK_ID=task-2 sh "$ROOT/volume-file-sync.sh" > "$TMP/o2" 2>&1 & p2=$!
+    TASK_ID=task-3 sh "$ROOT/volume-file-sync.sh" > "$TMP/o3" 2>&1 & p3=$!
+    wait $p1; r1=$?; wait $p2; r2=$?; wait $p3; r3=$?
+    n0=$(grep -c 'service scale myapp-staging_database=0' "$FAKE_LOG")
+    nc=$(grep -c 'service create --name volume-file-sync-copy' "$FAKE_LOG")
+    if [ $((r1 + r2 + r3)) -eq 0 ] && [ "$n0" -eq 1 ] && [ "$nc" -eq 1 ]; then
+        ok "3 execuções simultâneas: só uma para o serviço e copia"
+    else nok "concorrência (rc=$r1/$r2/$r3 scale0=$n0 create=$nc)"; fi
+}
+
+t_order; t_required; t_lock_released; t_lock_busy; t_lock_stale; t_concurrent; t_copy_cmd; t_copy_fails; t_term; t_stale_job; t_dry_run; t_cron; t_cron_missing
 echo "passed: $PASS  failed: $FAIL"
 rm -rf "$TMP"
 [ "$FAIL" -eq 0 ]

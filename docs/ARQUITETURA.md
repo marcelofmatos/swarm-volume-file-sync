@@ -50,7 +50,9 @@ sequenceDiagram
 
     G->>SW: service update --force stack_sync
     SW->>S: nova execução do job
-    S->>S: log da versão, valida variáveis e remove cópia antiga, se houver
+    S->>S: log da versão e valida variáveis
+    S->>SW: config create lock — se já existe com dono ativo, sai sem alterar nada
+    S->>S: remove cópia antiga, se houver
     S->>SW: service scale STOP_SERVICE=0
     SW->>D: para a task
     S->>SW: aguarda não haver task Running
@@ -62,6 +64,7 @@ sequenceDiagram
     Note over S: trap EXIT/TERM — roda sempre, com sucesso ou falha
     S->>SW: service rm volume-file-sync-copy
     S->>SW: service scale STOP_SERVICE=N
+    S->>SW: config rm lock
     SW->>D: sobe e aguarda healthy
     S-->>G: log com status e duração
 ```

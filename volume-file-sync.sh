@@ -16,6 +16,9 @@ COPY_IMAGE="${COPY_IMAGE:-alpine:3}"
 COPY_JOB="${COPY_JOB:-volume-file-sync-copy}"
 STOP_TIMEOUT="${STOP_TIMEOUT:-300}"
 DRY_RUN="${DRY_RUN:-false}"
+# Lock de execução única: config Swarm (nome único, criação atômica) com o dono no label.
+TASK_ID="${TASK_ID:-$(hostname)}"
+LOCK_NAME="${LOCK_NAME:-volume-file-sync-lock-$STOP_SERVICE}"
 
 START=$(date +%s)
 
@@ -37,20 +40,45 @@ remove_copy_job() {
     fi
 }
 
+take_lock() {
+    echo "$TASK_ID" | docker config create --label "owner=$TASK_ID" "$LOCK_NAME" - >/dev/null 2>&1
+}
+
+# Sai com 0, sem alterar nada, se outra execução ativa já detém o lock.
+acquire_lock() {
+    take_lock && return 0
+    owner=$(docker config inspect "$LOCK_NAME" --format '{{index .Spec.Labels "owner"}}' 2>/dev/null || true)
+    state=$(docker inspect --type task "$owner" --format '{{.Status.State}}' 2>/dev/null || true)
+    case "$state" in
+        new|pending|assigned|accepted|ready|preparing|starting|running)
+            log "outra execução em andamento (task $owner, $state); saindo sem alterar nada"
+            exit 0
+            ;;
+    esac
+    log "removendo lock órfão $LOCK_NAME (task ${owner:-?}, estado ${state:-inexistente})"
+    docker config rm "$LOCK_NAME" >/dev/null 2>&1 || true
+    if ! take_lock; then
+        log "lock assumido por outra execução; saindo sem alterar nada"
+        exit 0
+    fi
+}
+
 cleanup() {
     rc=$?
     trap - EXIT INT TERM
     remove_copy_job || rc=1
     log "subindo $STOP_SERVICE ($STOP_SERVICE_REPLICAS réplica(s))"
     run service scale "$STOP_SERVICE=$STOP_SERVICE_REPLICAS" --detach=false || rc=1
+    [ "$DRY_RUN" = true ] || docker config rm "$LOCK_NAME" >/dev/null 2>&1 || rc=1
     log "fim: status $rc em $(( $(date +%s) - START ))s"
     exit "$rc"
 }
 
-remove_copy_job
+[ "$DRY_RUN" = true ] || acquire_lock
 trap cleanup EXIT
 trap 'log "interrompido (TERM)"; exit 143' TERM
 trap 'log "interrompido (INT)"; exit 130' INT
+remove_copy_job
 
 log "parando $STOP_SERVICE"
 run service scale "$STOP_SERVICE=0" --detach=false

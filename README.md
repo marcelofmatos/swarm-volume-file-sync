@@ -26,8 +26,16 @@ Arquitetura e fluxo, com diagramas: [docs/ARQUITETURA.md](docs/ARQUITETURA.md).
 | **Manual** | num manager: `docker service update --force <stack>_sync` |
 
 Todas as formas fazem a mesma coisa: forçam o update do serviço-job `<stack>_sync`, e o Swarm re-executa o job.
-Se a sincronização for disparada enquanto outra ainda roda, a anterior é interrompida: o `trap`
-remove a cópia e sobe o serviço, e uma nova sincronização começa.
+**Execução única:** o script pega um lock atômico antes de mexer em qualquer coisa, uma config
+Swarm `volume-file-sync-lock-<STOP_SERVICE>` com a task dona no label. Se outra execução ativa
+já tem o lock, a nova sai com status 0 sem alterar nada. Um lock deixado por uma task que morreu
+é removido automaticamente. O lock protege contra disparos repetidos e também contra o Swarm
+criar mais de uma task para o mesmo job (já observado com `replicated-job`).
+Se o update do job interromper uma execução em andamento, o `trap` remove a cópia, sobe o
+serviço e libera o lock. Nesse caso, dispare de novo.
+
+> O Portainer CE mostra serviços em modo job como **"global"**. O modo real é `replicated-job`
+> (`docker service inspect <stack>_sync`).
 
 Para acompanhar: `docker service logs -f <stack>_sync` (num manager).
 
@@ -58,7 +66,9 @@ Para acompanhar: `docker service logs -f <stack>_sync` (num manager).
 | `SRC_VOLUME` / `DST_VOLUME` | sim | — | volumes de origem e destino (driver `local`) |
 | `FILE_NAME` | sim | — | arquivo copiado |
 | `COPY_IMAGE` | não | `alpine:3` | imagem do job de cópia (só usa `sh`/`cp`/`mv`) |
-| `DRY_RUN` | não | `false` | `true` só imprime os comandos `docker` |
+| `DRY_RUN` | não | `false` | `true` só imprime os comandos `docker` (não pega o lock) |
+| `TASK_ID` | não | hostname | dono do lock. Na stack vem de `{{.Task.ID}}` |
+| `LOCK_NAME` | não | `volume-file-sync-lock-<STOP_SERVICE>` | nome da config usada como lock |
 
 ## Deploy
 
@@ -93,6 +103,8 @@ Eles cobrem:
 - a ordem scale 0 → cópia → scale 1;
 - a falha sem tocar no cluster quando falta uma variável obrigatória;
 - o serviço voltar quando a cópia falha ou o script recebe TERM;
+- o lock: adquirido antes de tudo e liberado no fim, lock ocupado (sai sem tocar em nada), lock órfão;
+- 3 execuções simultâneas, em que só uma para o serviço e copia;
 - a remoção de um job de cópia antigo;
 - o `DRY_RUN`;
 - o crontab gerado.

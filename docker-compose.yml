@@ -20,6 +20,8 @@ services:
       DST_VOLUME: ${DST_VOLUME:?}
       FILE_NAME: ${FILE_NAME:?}
       COPY_IMAGE: ${COPY_IMAGE:-alpine:3}
+      # Dono do lock de execução única (template do Swarm, resolvido por task).
+      TASK_ID: "{{.Task.ID}}"
     stop_grace_period: 2m
     deploy:
       mode: replicated-job
