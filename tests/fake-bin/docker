@@ -1,0 +1,22 @@
+#!/bin/sh
+# docker falso: registra a chamada em $FAKE_LOG e simula respostas.
+#   FAKE_COPY_STATE   estado da task do job de cópia (default "Complete 1 second ago")
+#   FAKE_STALE_JOB=1  simula job de cópia sobrando de execução anterior
+#   FAKE_COPY_SLEEP   segundos que o "service create" demora
+echo "docker $*" >> "$FAKE_LOG"
+case "$1 $2" in
+    "service inspect")
+        [ "$3" = "volume-file-sync-copy" ] || exit 0
+        grep -q '^docker service create --name volume-file-sync-copy' "$FAKE_LOG" && exit 0
+        [ "${FAKE_STALE_JOB:-0}" = 1 ] && exit 0
+        exit 1
+        ;;
+    "service ps")
+        [ "$3" = "volume-file-sync-copy" ] && echo "${FAKE_COPY_STATE:-Complete 1 second ago}"
+        exit 0
+        ;;
+    "service create")
+        sleep "${FAKE_COPY_SLEEP:-0}"
+        ;;
+esac
+exit 0

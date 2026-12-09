@@ -1,0 +1,40 @@
+# Stack Swarm — deploy (Portainer ou docker stack deploy) com as variáveis do .env.
+# SYNC_SERVICE deve ser "<nome-da-stack>_sync".
+version: "3.8"
+
+x-common: &common
+  image: ghcr.io/marcelofmatos/swarm-volume-file-sync:${IMAGE_TAG:-latest}
+  volumes:
+    - /var/run/docker.sock:/var/run/docker.sock
+
+services:
+  # Job one-shot: cada "update --force" (webhook do Portainer, cron ou manual) re-executa.
+  sync:
+    <<: *common
+    command: ["volume-file-sync"]
+    environment:
+      STOP_SERVICE: ${STOP_SERVICE:?}
+      STOP_SERVICE_REPLICAS: ${STOP_SERVICE_REPLICAS:-1}
+      NODE: ${NODE:?}
+      SRC_VOLUME: ${SRC_VOLUME:?}
+      DST_VOLUME: ${DST_VOLUME:?}
+      FILE_NAME: ${FILE_NAME:?}
+      COPY_IMAGE: ${COPY_IMAGE:-alpine:3}
+    stop_grace_period: 2m
+    deploy:
+      mode: replicated-job
+      restart_policy:
+        condition: none
+      placement:
+        constraints: [node.role == manager]
+
+  cron:
+    <<: *common
+    command: ["cron-entrypoint"]
+    environment:
+      CRON_SCHEDULE: ${CRON_SCHEDULE:?}
+      SYNC_SERVICE: ${SYNC_SERVICE:?}
+    deploy:
+      replicas: 1
+      placement:
+        constraints: [node.role == manager]
