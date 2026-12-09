@@ -7,7 +7,7 @@ de homologação/staging (um `.fdb` do Firebird, por exemplo) com o arquivo de p
 Fluxo:
 
 1. para o serviço de destino (`STOP_SERVICE`, scale 0);
-2. copia `SRC_VOLUME/FILE_NAME` para `DST_VOLUME/FILE_NAME` num job one-shot no nó `NODE`,
+2. copia `SRC_VOLUME/FILE_NAME` para `DST_VOLUME/FILE_NAME` num serviço de cópia one-shot no nó `NODE`,
    gravando num `.tmp` e depois fazendo `mv` atômico (se falhar no meio, o arquivo antigo fica intacto);
 3. sobe o serviço de novo (scale `STOP_SERVICE_REPLICAS`). Isso acontece **sempre**, mesmo se a
    cópia falhar ou o job for interrompido.
@@ -25,17 +25,23 @@ Arquitetura e fluxo, com diagramas: [docs/ARQUITETURA.md](docs/ARQUITETURA.md).
 | **Agendado** | serviço `<stack>_cron`, no horário de `CRON_SCHEDULE` (**UTC**) |
 | **Manual** | num manager: `docker service update --force <stack>_sync` |
 
-Todas as formas fazem a mesma coisa: forçam o update do serviço-job `<stack>_sync`, e o Swarm re-executa o job.
-**Execução única:** o script pega um lock atômico antes de mexer em qualquer coisa, uma config
-Swarm `volume-file-sync-lock-<STOP_SERVICE>` com a task dona no label. Se outra execução ativa
-já tem o lock, a nova sai com status 0 sem alterar nada. Um lock deixado por uma task que morreu
-é removido automaticamente. O lock protege contra disparos repetidos e também contra o Swarm
-criar mais de uma task para o mesmo job (já observado com `replicated-job`).
-Se o update do job interromper uma execução em andamento, o `trap` remove a cópia, sobe o
-serviço e libera o lock. Nesse caso, dispare de novo.
+Todas as formas fazem a mesma coisa: forçam o update do serviço `<stack>_sync`, o que
+incrementa o contador `ForceUpdate` dele e recria o container.
 
-> O Portainer CE mostra serviços em modo job como **"global"**. O modo real é `replicated-job`
-> (`docker service inspect <stack>_sync`).
+**Como o disparo é detectado:** o `sync` é um serviço comum (`replicated`, 1 réplica). Ao
+iniciar, ele compara o `ForceUpdate` do próprio serviço com o último valor processado, guardado
+no label de uma config Swarm (`volume-file-sync-state-<STOP_SERVICE>`). Se mudou, grava o novo
+valor e sincroniza. Se não mudou, não faz nada. Depois, em qualquer caso, fica ocioso.
+Por isso **deploy, reinício do container ou troca de nó não sincronizam**. O primeiro start só
+registra o estado.
+
+**Execução única:** com 1 réplica e `update_config.order: stop-first`, nunca existem dois
+containers do `sync` ao mesmo tempo. Um disparo no meio de uma sincronização para o container
+atual: o `trap` remove a cópia e religa o serviço. Depois o novo container sincroniza de novo.
+
+> **Por que não `replicated-job`:** num cluster Docker 28.1.1, um `replicated-job` com
+> `TotalCompletions=1` criou 3 tasks ao mesmo tempo e continuou re-executando sem parar. As
+> cópias paralelas no mesmo arquivo o corromperam. Por isso nem o `sync` nem a cópia usam job.
 
 Para acompanhar: `docker service logs -f <stack>_sync` (num manager).
 
@@ -46,8 +52,9 @@ Para acompanhar: `docker service logs -f <stack>_sync` (num manager).
 | Arquivo | Papel |
 |---|---|
 | `Dockerfile` | imagem `ghcr.io/marcelofmatos/swarm-volume-file-sync` (base `docker:28-cli` + scripts) |
-| `docker-compose.yml` | stack Swarm: `sync` (replicated-job) e `cron`, ambos com a imagem acima |
-| `volume-file-sync.sh` | script do job (`volume-file-sync` na imagem, comando padrão) |
+| `docker-compose.yml` | stack Swarm: `sync` e `cron` (ambos `replicated`), com a imagem acima |
+| `trigger-entrypoint.sh` | serviço `sync`: detecta disparo novo e chama a sincronização (`trigger-entrypoint` na imagem, comando padrão) |
+| `volume-file-sync.sh` | uma sincronização: scale 0 → cópia → scale de volta (`volume-file-sync` na imagem) |
 | `cron-entrypoint.sh` | gera o crontab e roda o `crond` (`cron-entrypoint` na imagem) |
 | `.github/workflows/release-and-build.yml` | testes, tag SemVer, GitHub Release e push da imagem no GHCR |
 | `.env.example` | modelo das variáveis. Copie para `.env` (que não é versionado) |
@@ -58,7 +65,9 @@ Para acompanhar: `docker service logs -f <stack>_sync` (num manager).
 | Variável | Obrigatória | Padrão | Uso |
 |---|---|---|---|
 | `IMAGE_TAG` | não | `latest` | tag da imagem (fixe uma versão `x.y.z` em produção) |
+| `MANAGER_NODE` | sim | — | hostname do manager onde rodam `sync` e `cron` (precisam do socket de um manager) |
 | `CRON_SCHEDULE` | sim | — | agenda em UTC, ex.: `0 6 * * *` |
+| `CRON_REPLICAS` | não | `1` | `0` desativa o agendamento (webhook e disparo manual continuam) |
 | `SYNC_SERVICE` | sim | — | `<nome-da-stack>_sync` (o serviço que o cron dispara) |
 | `STOP_SERVICE` | sim | — | serviço parado durante a cópia |
 | `STOP_SERVICE_REPLICAS` | não | `1` | réplicas ao religar |
@@ -66,22 +75,23 @@ Para acompanhar: `docker service logs -f <stack>_sync` (num manager).
 | `SRC_VOLUME` / `DST_VOLUME` | sim | — | volumes de origem e destino (driver `local`) |
 | `FILE_NAME` | sim | — | arquivo copiado |
 | `COPY_IMAGE` | não | `alpine:3` | imagem do job de cópia (só usa `sh`/`cp`/`mv`) |
-| `DRY_RUN` | não | `false` | `true` só imprime os comandos `docker` (não pega o lock) |
-| `TASK_ID` | não | hostname | dono do lock. Na stack vem de `{{.Task.ID}}` |
-| `LOCK_NAME` | não | `volume-file-sync-lock-<STOP_SERVICE>` | nome da config usada como lock |
+| `DRY_RUN` | não | `false` | `true` só imprime os comandos `docker` |
+| `SELF_SERVICE` | sim | — | nome do próprio serviço `sync`. Na stack vem de `{{.Service.Name}}` |
+| `STATE_NAME` | não | `volume-file-sync-state-<STOP_SERVICE>` | config Swarm com o último `ForceUpdate` processado |
 
 ## Deploy
 
 1. Copie `.env.example` para `.env` e preencha.
 2. Faça o deploy da stack com as variáveis do `.env`, pelo Portainer (stack Swarm) ou com
    `docker stack deploy -c docker-compose.yml <stack>` num manager.
-   **Atenção:** o deploy já executa o job uma vez, então o serviço de destino fica fora por alguns minutos.
+   O deploy **não** sincroniza: o primeiro start do `sync` só registra o estado. Para sincronizar,
+   dispare (webhook, cron ou `docker service update --force <stack>_sync`).
 3. (Opcional) No Portainer, ative o **Service webhook** do serviço `<stack>_sync`.
 
 ### Versões, release e rollback
 
 A imagem é versionada com SemVer. A versão rodando aparece na 1ª linha do log
-(`volume-file-sync x.y.z iniciando`).
+(`volume-file-sync-trigger x.y.z iniciando`).
 
 - **Release:** em *Actions → 🚀 Release and build → Run workflow*, escolha `patch`/`minor`/`major`.
   O workflow roda os testes, cria a tag e o GitHub Release, e publica a imagem com as tags
@@ -103,8 +113,10 @@ Eles cobrem:
 - a ordem scale 0 → cópia → scale 1;
 - a falha sem tocar no cluster quando falta uma variável obrigatória;
 - o serviço voltar quando a cópia falha ou o script recebe TERM;
-- o lock: adquirido antes de tudo e liberado no fim, lock ocupado (sai sem tocar em nada), lock órfão;
-- 3 execuções simultâneas, em que só uma para o serviço e copia;
+- o serviço de cópia ser `replicated` com 1 réplica, e a espera até a task de cópia terminar;
+- o disparo: o 1º start só registra o estado, um restart sem disparo novo não sincroniza, um
+  disparo novo grava o estado e sincroniza, uma falha não derruba o `sync`, e um TERM no meio da
+  cópia é repassado ao sync;
 - a remoção de um job de cópia antigo;
 - o `DRY_RUN`;
 - o crontab gerado.

@@ -15,10 +15,8 @@ STOP_SERVICE_REPLICAS="${STOP_SERVICE_REPLICAS:-1}"
 COPY_IMAGE="${COPY_IMAGE:-alpine:3}"
 COPY_JOB="${COPY_JOB:-volume-file-sync-copy}"
 STOP_TIMEOUT="${STOP_TIMEOUT:-300}"
+COPY_POLL="${COPY_POLL:-10}"
 DRY_RUN="${DRY_RUN:-false}"
-# Lock de execução única: config Swarm (nome único, criação atômica) com o dono no label.
-TASK_ID="${TASK_ID:-$(hostname)}"
-LOCK_NAME="${LOCK_NAME:-volume-file-sync-lock-$STOP_SERVICE}"
 
 START=$(date +%s)
 
@@ -40,41 +38,16 @@ remove_copy_job() {
     fi
 }
 
-take_lock() {
-    echo "$TASK_ID" | docker config create --label "owner=$TASK_ID" "$LOCK_NAME" - >/dev/null 2>&1
-}
-
-# Sai com 0, sem alterar nada, se outra execução ativa já detém o lock.
-acquire_lock() {
-    take_lock && return 0
-    owner=$(docker config inspect "$LOCK_NAME" --format '{{index .Spec.Labels "owner"}}' 2>/dev/null || true)
-    state=$(docker inspect --type task "$owner" --format '{{.Status.State}}' 2>/dev/null || true)
-    case "$state" in
-        new|pending|assigned|accepted|ready|preparing|starting|running)
-            log "outra execução em andamento (task $owner, $state); saindo sem alterar nada"
-            exit 0
-            ;;
-    esac
-    log "removendo lock órfão $LOCK_NAME (task ${owner:-?}, estado ${state:-inexistente})"
-    docker config rm "$LOCK_NAME" >/dev/null 2>&1 || true
-    if ! take_lock; then
-        log "lock assumido por outra execução; saindo sem alterar nada"
-        exit 0
-    fi
-}
-
 cleanup() {
     rc=$?
     trap - EXIT INT TERM
     remove_copy_job || rc=1
     log "subindo $STOP_SERVICE ($STOP_SERVICE_REPLICAS réplica(s))"
     run service scale "$STOP_SERVICE=$STOP_SERVICE_REPLICAS" --detach=false || rc=1
-    [ "$DRY_RUN" = true ] || docker config rm "$LOCK_NAME" >/dev/null 2>&1 || rc=1
     log "fim: status $rc em $(( $(date +%s) - START ))s"
     exit "$rc"
 }
 
-[ "$DRY_RUN" = true ] || acquire_lock
 trap cleanup EXIT
 trap 'log "interrompido (TERM)"; exit 143' TERM
 trap 'log "interrompido (INT)"; exit 130' INT
@@ -94,24 +67,27 @@ while docker service ps "$STOP_SERVICE" --format '{{.CurrentState}}' | grep -q '
 done
 
 log "copiando $SRC_VOLUME/$FILE_NAME -> $DST_VOLUME/$FILE_NAME em $NODE"
-# Em background + wait para que TERM interrompa na hora (o trap roda já).
+# Serviço replicated com 1 réplica e sem restart (não replicated-job: em alguns clusters o
+# Swarm cria mais de uma task por job, e cópias paralelas no mesmo arquivo o corrompem).
 run service create --name "$COPY_JOB" \
-    --mode replicated-job --restart-condition none --detach=false \
+    --mode replicated --replicas 1 --restart-condition none --detach \
     --constraint "node.hostname==$NODE" \
     --mount "type=volume,src=$SRC_VOLUME,dst=/src,readonly" \
     --mount "type=volume,src=$DST_VOLUME,dst=/dst" \
     --entrypoint sh "$COPY_IMAGE" \
-    -c "cp -f /src/$FILE_NAME /dst/$FILE_NAME.tmp && mv -f /dst/$FILE_NAME.tmp /dst/$FILE_NAME" &
-wait $!
+    -c "cp -f /src/$FILE_NAME /dst/$FILE_NAME.tmp && mv -f /dst/$FILE_NAME.tmp /dst/$FILE_NAME"
 
-if [ "$DRY_RUN" != true ]; then
+[ "$DRY_RUN" = true ] && exit 0
+while :; do
     state=$(docker service ps "$COPY_JOB" --format '{{.CurrentState}}' | head -n 1)
     case "$state" in
-        Complete*) log "cópia concluída ($state)" ;;
-        *)
+        Complete*) log "cópia concluída ($state)"; break ;;
+        Failed*|Rejected*|Shutdown*|Orphaned*)
             log "ERRO: job de cópia terminou como '$state'"
             docker service logs "$COPY_JOB" 2>&1 | tail -n 50 || true
             exit 1
             ;;
     esac
-fi
+    # Em background + wait para que TERM interrompa na hora (o trap roda já).
+    sleep "$COPY_POLL" & wait $!
+done

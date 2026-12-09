@@ -1,5 +1,8 @@
 # Stack Swarm — deploy (Portainer ou docker stack deploy) com as variáveis do .env.
 # SYNC_SERVICE deve ser "<nome-da-stack>_sync".
+# Sem replicated-job de propósito: em alguns clusters o Swarm cria tasks duplicadas e
+# re-executa jobs sem parar. Aqui o "sync" é um serviço comum de 1 réplica que só
+# sincroniza quando recebe um disparo novo (update --force).
 version: "3.8"
 
 x-common: &common
@@ -8,11 +11,12 @@ x-common: &common
     - /var/run/docker.sock:/var/run/docker.sock
 
 services:
-  # Job one-shot: cada "update --force" (webhook do Portainer, cron ou manual) re-executa.
+  # Disparo: "update --force" neste serviço (webhook do Portainer, cron ou manual).
   sync:
     <<: *common
-    command: ["volume-file-sync"]
+    command: ["trigger-entrypoint"]
     environment:
+      SELF_SERVICE: "{{.Service.Name}}"
       STOP_SERVICE: ${STOP_SERVICE:?}
       STOP_SERVICE_REPLICAS: ${STOP_SERVICE_REPLICAS:-1}
       NODE: ${NODE:?}
@@ -20,15 +24,15 @@ services:
       DST_VOLUME: ${DST_VOLUME:?}
       FILE_NAME: ${FILE_NAME:?}
       COPY_IMAGE: ${COPY_IMAGE:-alpine:3}
-      # Dono do lock de execução única (template do Swarm, resolvido por task).
-      TASK_ID: "{{.Task.ID}}"
-    stop_grace_period: 2m
+    # Tempo para o trap (remove a cópia e religa o serviço) num update no meio da cópia.
+    stop_grace_period: 3m
     deploy:
-      mode: replicated-job
-      restart_policy:
-        condition: none
+      replicas: 1
+      update_config:
+        order: stop-first
       placement:
-        constraints: [node.role == manager]
+        constraints:
+          - "node.hostname == ${MANAGER_NODE:?}"
 
   cron:
     <<: *common
@@ -37,6 +41,7 @@ services:
       CRON_SCHEDULE: ${CRON_SCHEDULE:?}
       SYNC_SERVICE: ${SYNC_SERVICE:?}
     deploy:
-      replicas: 1
+      replicas: ${CRON_REPLICAS:-1}
       placement:
-        constraints: [node.role == manager]
+        constraints:
+          - "node.hostname == ${MANAGER_NODE:?}"

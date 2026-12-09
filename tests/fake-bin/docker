@@ -2,40 +2,41 @@
 # docker falso: registra a chamada em $FAKE_LOG e simula respostas.
 #   FAKE_COPY_STATE   estado da task do job de cópia (default "Complete 1 second ago")
 #   FAKE_STALE_JOB=1  simula job de cópia sobrando de execução anterior
-#   FAKE_COPY_SLEEP   segundos que o "service create" demora
-#   FAKE_STATE        diretório de estado (configs = lock; mkdir é atômico)
-#   FAKE_OWNER_STATE  estado da task dona do lock em "docker inspect" (default running)
+#   FAKE_COPY_RUNNING_POLLS  quantas consultas ao job de cópia respondem "Running" antes do estado final
+#   FAKE_STATE        diretório de estado (configs Swarm)
+#   FAKE_FORCE        ForceUpdate do serviço $SELF_SERVICE (default 0)
 echo "docker $*" >> "$FAKE_LOG"
 case "$1 $2" in
     "service inspect")
+        if [ "$3" = "${SELF_SERVICE:-}" ]; then echo "${FAKE_FORCE:-0}"; exit 0; fi
         [ "$3" = "volume-file-sync-copy" ] || exit 0
         grep -q '^docker service create --name volume-file-sync-copy' "$FAKE_LOG" && exit 0
         [ "${FAKE_STALE_JOB:-0}" = 1 ] && exit 0
         exit 1
         ;;
     "service ps")
-        [ "$3" = "volume-file-sync-copy" ] && echo "${FAKE_COPY_STATE:-Complete 1 second ago}"
+        [ "$3" = "volume-file-sync-copy" ] || exit 0
+        n=$(cat "$FAKE_STATE/polls" 2>/dev/null || echo 0)
+        echo $((n + 1)) > "$FAKE_STATE/polls"
+        if [ "$n" -lt "${FAKE_COPY_RUNNING_POLLS:-0}" ]; then
+            echo "Running 1 second ago"
+        else
+            echo "${FAKE_COPY_STATE:-Complete 1 second ago}"
+        fi
         exit 0
         ;;
-    "service create")
-        sleep "${FAKE_COPY_SLEEP:-0}"
-        ;;
     "config create")
-        # docker config create --label owner=<id> <nome> -
-        owner=${4#owner=}
+        # docker config create --label <chave>=<valor> <nome> -  (guarda o valor do label)
         cat > /dev/null
         mkdir "$FAKE_STATE/cfg-$5" 2>/dev/null || { echo "config $5 already exists" >&2; exit 1; }
-        echo "$owner" > "$FAKE_STATE/cfg-$5/owner"
+        echo "${4#*=}" > "$FAKE_STATE/cfg-$5/label"
         ;;
     "config inspect")
-        [ -f "$FAKE_STATE/cfg-$3/owner" ] || exit 1
-        cat "$FAKE_STATE/cfg-$3/owner"
+        [ -f "$FAKE_STATE/cfg-$3/label" ] || exit 1
+        cat "$FAKE_STATE/cfg-$3/label"
         ;;
     "config rm")
         rm -rf "$FAKE_STATE/cfg-$3"
-        ;;
-    inspect*)
-        echo "${FAKE_OWNER_STATE:-running}"
         ;;
 esac
 exit 0
